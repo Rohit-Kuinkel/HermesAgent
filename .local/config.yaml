@@ -1,0 +1,215 @@
+# =====================================================================
+# Hermes multi-model pipeline config (TEMPLATE)
+#
+# This file is a template kept in the repo checkout under .local/ for
+# versioning convenience only. Hermes NEVER reads it from here.
+# Install it into your Hermes home:
+#
+#   native Windows:  %LOCALAPPDATA%\hermes\config.yaml
+#   Linux / WSL:     ~/.hermes/config.yaml
+#
+# If a config.yaml already exists there (hermes setup creates one),
+# MERGE the sections below into it instead of overwriting; your
+# existing gateway/tool settings would be lost otherwise.
+#
+# Design notes:
+# - Everything here is either a documented upstream key (model, agent,
+#   delegation, auxiliary) or our own x_pipeline section. Hermes'
+#   config loader is a lax deep-merge, so it keeps unknown top-level
+#   sections untouched; x_pipeline survives every `hermes update`.
+# - All model access is subscription OAuth (claude login / codex
+#   login). No pay-per-token API keys are needed anywhere in this file.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Native hermes keys (documented upstream schema)
+# ---------------------------------------------------------------------
+
+# The supervisor IS the hermes main agent. It runs on the ChatGPT
+# subscription via OAuth (openai-codex provider), so orchestration
+# itself never burns pay-per-token credits.
+model:
+  provider: openai-codex
+  default: gpt-5.6-sol
+  base_url: ""
+  api_mode: codex_responses
+
+agent:
+  # Effort ladder: none|minimal|low|medium|high|xhigh|max|ultra.
+  # Supervision is mostly routing and reading verdicts, so medium is
+  # enough; raise per model via reasoning_overrides instead of globally.
+  reasoning_effort: medium
+  reasoning_overrides: {}
+
+# Default engine for any delegate_task leaf the supervisor spawns
+# (hermes_native adapter roles, incidental parallel subtasks; the CLI
+# adapter roles never touch this). gpt-5.6-luna is a light model, so
+# high effort buys back reasoning depth, and it runs on the same
+# ChatGPT OAuth as the supervisor, keeping every leaf subscription-paid.
+delegation:
+  provider: openai-codex
+  model: gpt-5.6-luna
+  reasoning_effort: high
+
+# Emergency-only: native /review is the fallback judge if a case's
+# judge adapter binary is unavailable. This surface supports ONLY
+# provider/model/base_url/api_key/api_mode (no effort, no stored
+# instructions), which is exactly why the real judges below run
+# through adapters instead.
+auxiliary:
+  review:
+    provider: openai-codex
+    model: gpt-5.6-sol
+
+# =====================================================================
+# x_pipeline: our own section, interpreted by the "pipeline" skill
+# (skills/orchestration/pipeline/SKILL.md in your Hermes home).
+# Hermes core never reads this; the skill is its runtime.
+# =====================================================================
+x_pipeline:
+  version: 1
+  # Which case runs when the user does not name one.
+  # Switch with: hermes config set x_pipeline.active_case case2 --force
+  # (--force just skips the "unknown key" advisory notice.)
+  active_case: case1
+
+  # Shared text blocks. Cases inherit these; a case's own notes are
+  # APPENDED to the shared ones, so the guardrails here always apply.
+  defaults:
+    implementer_notes: |
+      Work in small, verifiable steps. Run the tests you touch before
+      declaring done. Never commit, push, or rewrite history; leave
+      the working tree for the user to review.
+    judge_notes: |
+      Judge the diff, not the implementer's self-description.
+      Check: correctness, edge cases, test coverage of changed lines,
+      and whether the change matches the task. Be adversarial but fair.
+    # The judge must answer in this exact shape so the supervisor can
+    # branch on it mechanically instead of interpreting prose.
+    verdict_contract: |
+      Respond ONLY with JSON:
+      {"verdict": "approve" | "revise",
+       "must_fix": ["..."], "nice_to_have": ["..."],
+       "reasoning": "one short paragraph"}
+    summary_notes: |
+      Two sections: "What was built" (plain language, list every
+      changed file) and "Review verdict" (the judge's must_fix items
+      first). No praise, no filler.
+    supervision:
+      max_revision_rounds: 2      # implementer retries on "revise" before giving up
+      escalate_to_user: true      # always show the final verdict, even a rejection
+
+  # Engine adapters: HOW to run a model. Cases only reference these by
+  # name, so swapping a CLI or adding a provider is a one-block change.
+  # Placeholders {prompt} {model} {effort} {max_turns} are filled by
+  # the pipeline skill at runtime.
+  adapters:
+    claude_cli:
+      kind: cli
+      # Flags per the bundled claude-code skill: --model accepts an
+      # alias or full model name, --effort one of the ladder below.
+      # A role may additionally carry a `subagents:` block (model,
+      # effort); the pipeline skill then appends --agents '<json>' to
+      # this command so the session's delegated workers run on that
+      # pin instead of inheriting the lead's model.
+      exec: claude -p "{prompt}" --model {model} --effort {effort} --output-format json --max-turns {max_turns}
+      effort_ladder: [low, medium, high, xhigh, max]
+      auth: subscription        # claude login (Pro/Max plan)
+    codex_cli:
+      kind: cli
+      # codex exec documents no --model/--effort flags in the bundled
+      # skill, so both are passed as -c config overrides. Verify these
+      # two keys once against your installed codex version.
+      exec: codex exec --sandbox workspace-write -c model="{model}" -c model_reasoning_effort="{effort}" "{prompt}"
+      effort_ladder: [minimal, low, medium, high]
+      auth: subscription        # codex login (ChatGPT plan)
+    hermes_native:
+      kind: native              # role runs as a delegate_task on the delegation.* pins above
+
+  cases:
+    # case1: sol implements, opus judges, haiku summarizes
+    case1:
+      implementer:
+        adapter: codex_cli
+        model: gpt-5.6-sol
+        effort: high
+        max_turns: 40
+        notes: |
+          Prefer minimal diffs over rewrites. If the task is ambiguous,
+          implement the conservative reading and flag the ambiguity.
+      judge:
+        adapter: claude_cli
+        model: claude-opus-5
+        effort: max
+        max_turns: 15
+        notes: |
+          You did not write this code; assume nothing. Reproduce at
+          least one claim from the implementation report before approving.
+      summarizer:
+        adapter: claude_cli
+        model: claude-haiku-4-5
+        effort: low
+        max_turns: 3
+      supervision:
+        max_revision_rounds: 3   # codex gets one extra retry in this case
+
+    # case2: the mirror setup: claude implements, codex judges,
+    # a lightweight codex model summarizes
+    case2:
+      implementer:
+        adapter: claude_cli
+        model: claude-opus-5
+        effort: high
+        max_turns: 40
+      judge:
+        adapter: codex_cli
+        model: gpt-5.6-sol
+        effort: high
+        notes: |
+          Focus on behavioral regressions and missing tests; style
+          nits go to nice_to_have only.
+      summarizer:
+        adapter: codex_cli
+        model: gpt-5.6-luna
+        effort: minimal
+
+    # case3: two-tier implementation team. An opus lead plans and
+    # integrates at high effort and delegates discrete sub-tasks to
+    # sonnet workers at medium effort, all inside ONE Claude Code
+    # session (claude's --agents mechanism, wired by the skill). The
+    # outer hermes supervisor loop is unchanged; running the lead as a
+    # claude CLI subprocess keeps it on plan quota, whereas making
+    # opus the hermes main model would hit the Anthropic OAuth
+    # overage-credit caveat.
+    case3:
+      implementer:
+        adapter: claude_cli
+        model: claude-opus-5
+        effort: high
+        max_turns: 60           # a lead plus workers needs more turns than a solo run
+        subagents:              # claude_cli only; interpreted by the pipeline skill
+          model: sonnet         # alias or full model id; every delegated worker runs on this
+          effort: medium
+        notes: |
+          You are the lead, not the typist. Decompose the task into
+          discrete sub-tasks and delegate each to a "worker" subagent;
+          keep decomposition, integration, conflict resolution, and
+          the final verification for yourself. Do not implement inline
+          what a worker could do.
+      judge:
+        adapter: claude_cli
+        model: claude-opus-5
+        effort: xhigh
+        max_turns: 25           # the judge investigates on its own, give it room
+        notes: |
+          Judge the produced code against the ORIGINAL requirement,
+          not against what the team says it built. Treat every claim
+          in the implementation report as a lead to verify, never as
+          evidence: confirm each one yourself via git diff, file
+          reads, and by running the relevant tests before ruling.
+          A claim that does not survive your own check goes straight
+          to must_fix.
+      # No model pinned on purpose: hermes_native routes the summary
+      # to the delegation pins above (gpt-5.6-luna @ high effort).
+      summarizer:
+        adapter: hermes_native
